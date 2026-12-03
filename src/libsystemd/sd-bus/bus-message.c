@@ -5129,27 +5129,21 @@ static int message_skip_fields(
 
                         (*signature)++;
 
-                } else if (t == SD_BUS_TYPE_STRUCT ||
-                           t == SD_BUS_TYPE_DICT_ENTRY) {
+                } else if (t == SD_BUS_TYPE_STRUCT_BEGIN) {
 
-                        r = signature_element_length(*signature, &l);
+                        /* The signature was validated before we got here, hence the brackets are
+                         * balanced and we can process the members inline: skip the padding to the
+                         * struct alignment here, and the closing bracket when we get to it. */
+                        r = message_peek_fields(m, ri, 8, /* nbytes= */ 0, /* ret= */ NULL);
                         if (r < 0)
                                 return r;
 
-                        assert(l >= 2);
-                        {
-                                char sig[l-1], *s;
-                                strncpy(sig, *signature + 1, l-1);
-                                s = sig;
+                        (*signature)++;
 
-                                r = message_skip_fields(m, ri, (const char**) &s, depth + 1);
-                                if (r < 0)
-                                        return r;
-                        }
-
-                        *signature += l;
-                } else
-                        return -EINVAL;
+                } else if (t == SD_BUS_TYPE_STRUCT_END)
+                        (*signature)++;
+                else
+                        return -EBADMSG;
         }
 }
 
