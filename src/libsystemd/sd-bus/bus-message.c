@@ -5017,10 +5017,9 @@ static int message_peek_field_signature(
 static int message_skip_fields(
                 sd_bus_message *m,
                 size_t *ri,
-                uint32_t array_size,
-                const char **signature) {
+                const char **signature,
+                unsigned depth) {
 
-        size_t original_index;
         int r;
 
         assert(m);
@@ -5028,15 +5027,12 @@ static int message_skip_fields(
         assert(signature);
         assert(!BUS_MESSAGE_IS_GVARIANT(m));
 
-        original_index = *ri;
+        if (depth >= BUS_CONTAINER_DEPTH)
+                return log_debug_errno(EBADMSG, "Maximum container nesting depth reached, refusing.");
 
         for (;;) {
                 char t;
                 size_t l;
-
-                if (array_size != (uint32_t) -1 &&
-                    array_size <= *ri - original_index)
-                        return 0;
 
                 t = **signature;
                 if (!t)
@@ -5087,28 +5083,33 @@ static int message_skip_fields(
 
                         assert(l >= 1);
                         {
-                                char sig[l-1], *s;
+                                char et = (*signature)[1];
                                 uint32_t nas;
                                 int alignment;
 
-                                strncpy(sig, *signature + 1, l-1);
-                                s = sig;
-
-                                alignment = bus_type_get_alignment(sig[0]);
+                                alignment = bus_type_get_alignment(et);
                                 if (alignment < 0)
                                         return alignment;
 
-                                r = message_peek_field_uint32(m, ri, 0, &nas);
+                                r = message_peek_field_uint32(m, ri, /* item_size= */ 0, &nas);
                                 if (r < 0)
                                         return r;
                                 if (nas > BUS_ARRAY_MAX_SIZE)
                                         return -EBADMSG;
 
-                                r = message_peek_fields(m, ri, alignment, 0, NULL);
+                                r = message_peek_fields(m, ri, alignment, /* nbytes= */ 0, /* ret= */ NULL);
                                 if (r < 0)
                                         return r;
 
-                                r = message_skip_fields(m, ri, nas, (const char**) &s);
+                                /* For elements of fixed size, the array must consist of whole elements */
+                                r = bus_type_get_size(et);
+                                if (r > 0 && nas % r != 0)
+                                        return -EBADMSG;
+
+                                /* Skip the array data in one go, without looking at the elements. Walking
+                                 * them one by one would let a peer make us spend a lot of CPU time on a
+                                 * large array with a deeply nested element signature. */
+                                r = message_peek_fields(m, ri, 1, nas, /* ret= */ NULL);
                                 if (r < 0)
                                         return r;
                         }
@@ -5122,33 +5123,27 @@ static int message_skip_fields(
                         if (r < 0)
                                 return r;
 
-                        r = message_skip_fields(m, ri, (uint32_t) -1, (const char**) &s);
+                        r = message_skip_fields(m, ri, &s, depth + 1);
                         if (r < 0)
                                 return r;
 
                         (*signature)++;
 
-                } else if (t == SD_BUS_TYPE_STRUCT ||
-                           t == SD_BUS_TYPE_DICT_ENTRY) {
+                } else if (t == SD_BUS_TYPE_STRUCT_BEGIN) {
 
-                        r = signature_element_length(*signature, &l);
+                        /* The signature was validated before we got here, hence the brackets are
+                         * balanced and we can process the members inline: skip the padding to the
+                         * struct alignment here, and the closing bracket when we get to it. */
+                        r = message_peek_fields(m, ri, 8, /* nbytes= */ 0, /* ret= */ NULL);
                         if (r < 0)
                                 return r;
 
-                        assert(l >= 2);
-                        {
-                                char sig[l-1], *s;
-                                strncpy(sig, *signature + 1, l-1);
-                                s = sig;
+                        (*signature)++;
 
-                                r = message_skip_fields(m, ri, (uint32_t) -1, (const char**) &s);
-                                if (r < 0)
-                                        return r;
-                        }
-
-                        *signature += l;
-                } else
-                        return -EINVAL;
+                } else if (t == SD_BUS_TYPE_STRUCT_END)
+                        (*signature)++;
+                else
+                        return -EBADMSG;
         }
 }
 
@@ -5447,7 +5442,7 @@ int bus_message_parse_fields(sd_bus_message *m) {
 
                 default:
                         if (!BUS_MESSAGE_IS_GVARIANT(m))
-                                r = message_skip_fields(m, &ri, (uint32_t) -1, (const char **) &signature);
+                                r = message_skip_fields(m, &ri, (const char **) &signature, /* depth= */ 0);
                 }
 
                 if (r < 0)
