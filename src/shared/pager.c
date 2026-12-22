@@ -61,6 +61,22 @@ static int pg_pid_get_owner_uid(pid_t pid, uid_t *uid) {
         return cg_pid_get_owner_uid(pid, uid);
 }
 
+static bool running_with_escalated_privileges(void) {
+        uid_t uid;
+        int r;
+
+        if (getenv("SUDO_UID"))
+                return true;
+
+        r = pg_pid_get_owner_uid(0, &uid);
+        if (r < 0) {
+                log_debug_errno(r, "pg_pid_get_owner_uid() failed, enabling pager secure mode: %m");
+                return true;
+        }
+
+        return uid != geteuid();
+}
+
 int pager_open(bool jump_to_end) {
         int fd[2];
         const char *pager;
@@ -127,16 +143,9 @@ int pager_open(bool jump_to_end) {
                 use_secure_mode = getenv_bool("SYSTEMD_PAGERSECURE");
                 trust_pager = use_secure_mode >= 0;
 
-                if (use_secure_mode == -ENXIO) {
-                        uid_t uid;
-
-                        r = pg_pid_get_owner_uid(0, &uid);
-                        if (r < 0)
-                                log_debug_errno(r, "pg_pid_get_owner_uid() failed, enabling pager secure mode: %m");
-
-                        use_secure_mode = r < 0 || uid != geteuid();
-
-                } else if (use_secure_mode < 0) {
+                if (use_secure_mode == -ENXIO)
+                        use_secure_mode = running_with_escalated_privileges();
+                else if (use_secure_mode < 0) {
                         log_warning_errno(use_secure_mode, "Unable to parse $SYSTEMD_PAGERSECURE, assuming true: %m");
                         use_secure_mode = true;
                 }
